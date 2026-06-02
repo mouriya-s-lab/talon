@@ -53,6 +53,7 @@ baileys-auth*
 .codex
 .sprite
 .playwright-mcp/
+.tmp/
 
 # Ad-hoc UI screenshots from local testing
 chat-ui-*.png
