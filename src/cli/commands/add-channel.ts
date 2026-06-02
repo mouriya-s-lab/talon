@@ -141,6 +141,14 @@ export function buildPlaceholderConfig(type: string): Record<string, unknown> {
       };
     case 'terminal':
       return { port: 8089, host: '127.0.0.1', token: '${TERMINAL_TOKEN}' };
+    case 'mattermost':
+      return {
+        baseUrl: 'https://mattermost.example.com',
+        token: '${MATTERMOST_TOKEN}',
+        channels: [],
+        allowDirectMessages: false,
+        requireMention: false,
+      };
     default:
       return {};
   }
