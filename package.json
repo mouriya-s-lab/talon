@@ -36,6 +36,7 @@
     "@mastra/core": "^1.22.0",
     "@mastra/mcp": "^1.4.1",
     "@modelcontextprotocol/sdk": "^1.27.1",
+    "@mouriya-s-lab/mattermost-ts-client": "github:mouriya-s-lab/mattermost-ts-client",
     "@opentelemetry/api": "^1.9.0",
     "@opentelemetry/exporter-trace-otlp-http": "^0.213.0",
     "@opentelemetry/resources": "^2.6.1",

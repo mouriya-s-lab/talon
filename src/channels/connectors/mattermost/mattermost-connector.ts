@@ -1,15 +1,21 @@
 /**
- * Mattermost channel connector — skeleton.
+ * Mattermost channel connector.
  *
- * This is the scaffolding child (#2 of umbrella `mouriya-s-lab/talon#1`):
- * it satisfies the `ChannelConnector` interface so the daemon's factory and
- * config layer accept type `'mattermost'`, but it does not yet open a
- * WebSocket or call the REST API. `start()` validates auth + base URL and
- * logs that the connector is in skeleton mode; `send()` returns an error
- * indicating the runtime path is not implemented yet.
+ * Child `mouriya-s-lab/talon#3` wires REST + WebSocket inbound on top of
+ * the skeleton from `#2`. `start()` now:
  *
- * Real REST + WS wiring lands in child `mouriya-s-lab/talon#3`. Triage and
- * outbound `send()` semantics land in child `mouriya-s-lab/talon#4`.
+ *  1. Validates `baseUrl` + parses auth into a typed `MattermostAuth`.
+ *  2. Constructs (or accepts injected) REST + WS clients.
+ *  3. Calls `GET /users/me` to resolve and cache `selfUserId`.
+ *  4. Opens the WebSocket, completes `authentication_challenge`, then
+ *     subscribes to `posted` events.
+ *  5. For each `posted` event: parse → self-echo filter (drop if
+ *     `post.user_id === selfUserId`) → project to `InboundEvent` →
+ *     emit to the registered handler.
+ *
+ * Triage (`channels` whitelist / `allowDirectMessages` / `requireMention`)
+ * and `send()` semantics still land in `#4`. `send()` in this file returns
+ * a "not implemented" `ChannelError` as before.
  */
 
 import type pino from 'pino';
@@ -21,24 +27,37 @@ import { ChannelError, ConfigError } from '../../../core/errors/error-types.js';
 
 import { markdownToMattermost } from './mattermost-format.js';
 import {
+  parsePostedFrame,
+  projectToInboundEvent,
+} from './mattermost-inbound.js';
+import {
+  createMattermostRestClient,
+  deriveWebsocketUrl,
+  type MattermostRestClient,
+} from './mattermost-rest.js';
+import { MattermostWsClient, type WsFactory } from './mattermost-ws.js';
+import {
   parseMattermostAuth,
   type MattermostAuth,
   type MattermostChannelConfig,
+  type MattermostWsFrame,
 } from './mattermost-types.js';
 
 /**
- * Channel connector for Mattermost.
- *
- * Lifecycle (skeleton phase):
- * - `start()` — parse auth + baseUrl; if invalid, throw a ConfigError. Log a
- *   "skeleton mode" warning so operators don't believe the connector is live.
- * - `stop()` — no-op.
- * - `send()` — returns `err(ChannelError('not implemented'))`. The pipeline
- *   should never reach this in skeleton mode because no inbound events will
- *   be produced.
- * - `format()` — implemented now (Markdown passthrough + @mention escape) so
- *   downstream tests can rely on a stable transformation.
+ * Hooks exposed for unit tests to inject fake REST / WS clients.
+ * Production paths leave both fields undefined; the connector then
+ * constructs real `fetch`-backed REST and real `ws`-backed WebSocket.
  */
+export interface MattermostConnectorTestHooks {
+  restFactory?: (opts: {
+    baseUrl: string;
+    auth: MattermostAuth;
+  }) => MattermostRestClient;
+  wsFactory?: WsFactory;
+  /** Override `Date.now()` for deterministic timestamps in tests. */
+  now?: () => number;
+}
+
 export class MattermostConnector implements ChannelConnector {
   readonly type = 'mattermost';
   readonly name: string;
@@ -46,26 +65,24 @@ export class MattermostConnector implements ChannelConnector {
   private handler?: (event: InboundEvent) => void | Promise<void>;
   private running = false;
   private auth?: MattermostAuth;
-  /** Resolved /users/me ID; set by child #3 when REST wiring lands. */
+  private rest?: MattermostRestClient;
+  private wsClient?: MattermostWsClient;
+  /** Resolved /users/me ID; cached after start(). */
   private selfUserId?: string;
 
   constructor(
     private readonly config: MattermostChannelConfig,
     private readonly channelName: string,
     private readonly logger: pino.Logger,
+    private readonly hooks: MattermostConnectorTestHooks = {},
   ) {
     this.name = channelName;
   }
 
   // ---------------------------------------------------------------------------
-  // ChannelConnector
+  // ChannelConnector lifecycle
   // ---------------------------------------------------------------------------
 
-  // Skeleton stage: no async work yet (REST handshake lands in #3). The async
-  // signature is required by ChannelConnector and preserves rejection semantics
-  // for thrown ConfigError so callers' `await` catches it. The require-await
-  // disable is intentional and removed once #3 awaits `getMe()`.
-  // eslint-disable-next-line @typescript-eslint/require-await
   async start(): Promise<void> {
     if (this.running) {
       this.logger.debug({ channelName: this.name }, 'mattermost: already running');
@@ -83,20 +100,80 @@ export class MattermostConnector implements ChannelConnector {
     }
     this.auth = authResult.value;
 
+    this.rest = this.hooks.restFactory
+      ? this.hooks.restFactory({ baseUrl, auth: this.auth })
+      : createMattermostRestClient({ baseUrl, auth: this.auth });
+
+    let me;
+    try {
+      me = await this.rest.getMe();
+    } catch (e) {
+      this.auth = undefined;
+      this.rest = undefined;
+      if (e instanceof ChannelError) throw e;
+      throw new ChannelError(
+        `mattermost: /users/me failed during start: ${String(e)}`,
+        e instanceof Error ? e : undefined,
+      );
+    }
+    if (!me.id || me.id.length === 0) {
+      this.auth = undefined;
+      this.rest = undefined;
+      throw new ChannelError('mattermost: /users/me returned empty user id.');
+    }
+    this.selfUserId = me.id;
+    this.logger.info(
+      { channelName: this.name, selfUserId: me.id, selfUsername: me.username, authKind: this.auth.kind },
+      'mattermost: self identity resolved',
+    );
+
+    const wsUrl = deriveWebsocketUrl(baseUrl);
+    this.wsClient = new MattermostWsClient({
+      wsUrl,
+      auth: this.auth,
+      logger: this.logger,
+      channelName: this.name,
+      onFrame: (frame): Promise<void> => this.handleWsFrame(frame),
+      wsFactory: this.hooks.wsFactory,
+      heartbeatIntervalMs: this.config.heartbeatIntervalMs,
+      initialBackoffMs: this.config.reconnectInitialBackoffMs,
+      maxBackoffMs: this.config.reconnectMaxBackoffMs,
+    });
+
+    try {
+      await this.wsClient.start();
+    } catch (e) {
+      this.logger.error(
+        { channelName: this.name, err: e },
+        'mattermost: websocket auth failed during start',
+      );
+      this.wsClient = undefined;
+      this.selfUserId = undefined;
+      this.auth = undefined;
+      this.rest = undefined;
+      throw e instanceof Error ? e : new ChannelError(String(e));
+    }
+
     this.running = true;
-    this.logger.warn(
-      { channelName: this.name, baseUrl, authKind: this.auth.kind },
-      'mattermost connector started in skeleton mode — no REST/WS wiring yet (see mouriya-s-lab/talon#3)',
+    this.logger.info(
+      { channelName: this.name, wsUrl },
+      'mattermost connector started (REST + WS live)',
     );
   }
 
-  // Skeleton stop is fully sync; #3 introduces WS teardown that needs await.
-  // eslint-disable-next-line @typescript-eslint/require-await
   async stop(): Promise<void> {
-    if (!this.running) return;
+    if (!this.running && !this.wsClient) return;
     this.running = false;
+    if (this.wsClient) {
+      this.wsClient.stop();
+      this.wsClient = undefined;
+    }
     this.auth = undefined;
+    this.rest = undefined;
     this.selfUserId = undefined;
+    // No async work after wsClient.stop; explicit yield satisfies the
+    // ChannelConnector Promise<void> return.
+    await Promise.resolve();
     this.logger.info({ channelName: this.name }, 'mattermost connector stopped');
   }
 
@@ -104,8 +181,9 @@ export class MattermostConnector implements ChannelConnector {
     this.handler = handler;
   }
 
-  // Skeleton send is a Result-wrapped "not implemented"; #4 replaces it with
-  // real REST POST + attachment upload, both awaited.
+  // Outbound `send()` lands in #4. The skeleton response is preserved here
+  // so accidental routing in #3 still surfaces a typed ChannelError rather
+  // than silently doing nothing.
   // eslint-disable-next-line @typescript-eslint/require-await
   async send(
     _externalThreadId: string,
@@ -113,7 +191,7 @@ export class MattermostConnector implements ChannelConnector {
   ): Promise<Result<void, ChannelError>> {
     return err(
       new ChannelError(
-        `mattermost: send() not implemented in skeleton (channel "${this.name}") — see mouriya-s-lab/talon#4`,
+        `mattermost: send() not implemented yet for channel "${this.name}" — lands in mouriya-s-lab/talon#4`,
       ),
     );
   }
@@ -127,22 +205,68 @@ export class MattermostConnector implements ChannelConnector {
   }
 
   setSiblingBotIds(_ids: Set<string>): void {
-    // Mattermost connector filters self echoes by comparing post.user_id to
-    // this.selfUserId (set by child #3). Sibling-bot filtering is not used
-    // because user-account form has no bot-fleet concept.
+    // User-account form has no sibling-bot concept; selfUserId already
+    // filters our own echoes.
   }
 
   // ---------------------------------------------------------------------------
-  // Test affordances (intentionally minimal)
+  // Test affordances
   // ---------------------------------------------------------------------------
 
-  /** Snapshot of the resolved auth kind, or undefined when not started. */
   getAuthKindForTesting(): MattermostAuth['kind'] | undefined {
     return this.auth?.kind;
   }
 
-  /** Visible to tests so they can assert handler registration. */
   hasHandlerForTesting(): boolean {
     return this.handler !== undefined;
+  }
+
+  getSelfUserIdForTesting(): string | undefined {
+    return this.selfUserId;
+  }
+
+  /**
+   * Drive the WS frame path directly from a test. Exposes the same code path
+   * the real WS client invokes — bypasses transport so tests don't need a
+   * fake socket when they only care about the inbound mapping.
+   */
+  async feedFrameForTesting(frame: MattermostWsFrame): Promise<void> {
+    await this.handleWsFrame(frame);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Inbound routing
+  // ---------------------------------------------------------------------------
+
+  private async handleWsFrame(frame: MattermostWsFrame): Promise<void> {
+    const parsed = parsePostedFrame(frame);
+    if (!parsed) return;
+    const event = projectToInboundEvent(parsed, {
+      channelType: this.type,
+      channelName: this.name,
+      selfUserId: this.selfUserId,
+    });
+    if (!event) {
+      this.logger.debug(
+        { channelName: this.name, postId: parsed.post.id },
+        'mattermost: dropped self-echo or non-projectable frame',
+      );
+      return;
+    }
+    if (!this.handler) {
+      this.logger.warn(
+        { channelName: this.name, postId: parsed.post.id },
+        'mattermost: inbound event without registered handler — dropping',
+      );
+      return;
+    }
+    try {
+      await this.handler(event);
+    } catch (handlerErr) {
+      this.logger.error(
+        { channelName: this.name, postId: parsed.post.id, err: handlerErr },
+        'mattermost: handler threw on inbound event',
+      );
+    }
   }
 }

@@ -1,29 +1,28 @@
 /**
- * Skeleton-level tests for the Mattermost connector.
+ * Stable interface-level tests for the Mattermost connector.
  *
- * These verify the wiring required for child `mouriya-s-lab/talon#2`:
- * - `ChannelConfigSchema` accepts `type: 'mattermost'`.
- * - `createConnector('mattermost', ...)` returns a connector (not null).
- * - `buildPlaceholderConfig('mattermost')` returns the five expected fields.
- * - `parseMattermostAuth` enforces exactly-one-of for the three token fields.
- * - The connector satisfies the `ChannelConnector` interface and `start()`
- *   succeeds in skeleton mode when given valid auth.
- * - `format()` escapes plain-text `@username` mentions while leaving code
- *   regions alone.
+ * These cover wiring/contract concerns that remain invariant across the
+ * REST + WS expansion in child `mouriya-s-lab/talon#3`:
  *
- * REST/WS behavior is exercised by child #3 tests; triage and outbound
- * `send()` semantics are exercised by child #4 tests.
+ * - Config schema accepts `type: 'mattermost'`.
+ * - Factory returns a `MattermostConnector` (not null).
+ * - Placeholder config has the five expected fields.
+ * - `parseMattermostAuth` enforces exactly-one-of.
+ * - Lifecycle pre-REST guards (empty baseUrl / no token) still throw before
+ *   any network IO.
+ * - `format()` escape rules.
+ *
+ * REST + WebSocket inbound flow lives in `mattermost-rest-ws.test.ts`;
+ * pure inbound mapping in `mattermost-inbound.test.ts`.
  */
 
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import pino from 'pino';
 
 import { ChannelConfigSchema } from '../../../../../src/core/config/config-schema.js';
 import { createConnector } from '../../../../../src/daemon/channel-factory.js';
 import { buildPlaceholderConfig } from '../../../../../src/cli/commands/add-channel.js';
-import {
-  VALID_CHANNEL_TYPES,
-} from '../../../../../src/cli/config-utils.js';
+import { VALID_CHANNEL_TYPES } from '../../../../../src/cli/config-utils.js';
 import {
   MattermostConnector,
 } from '../../../../../src/channels/connectors/mattermost/mattermost-connector.js';
@@ -117,20 +116,8 @@ describe('parseMattermostAuth', () => {
   });
 });
 
-describe('MattermostConnector skeleton', () => {
-  it('start() succeeds with valid auth', async () => {
-    const conn = new MattermostConnector(
-      { baseUrl: 'https://example.com', token: 'pat-xxx' },
-      'mm-test',
-      silentLogger,
-    );
-    await expect(conn.start()).resolves.toBeUndefined();
-    expect(conn.getAuthKindForTesting()).toBe('pat');
-    await conn.stop();
-    expect(conn.getAuthKindForTesting()).toBeUndefined();
-  });
-
-  it('start() rejects when baseUrl is empty', async () => {
+describe('MattermostConnector pre-IO guards', () => {
+  it('start() rejects when baseUrl is empty (no REST/WS hooks needed)', async () => {
     const conn = new MattermostConnector(
       { baseUrl: '', token: 'pat-xxx' },
       'mm-test',
@@ -139,48 +126,13 @@ describe('MattermostConnector skeleton', () => {
     await expect(conn.start()).rejects.toThrow(/baseUrl/);
   });
 
-  it('start() rejects when no token is provided', async () => {
+  it('start() rejects when no token is provided (no REST/WS hooks needed)', async () => {
     const conn = new MattermostConnector(
       { baseUrl: 'https://example.com' },
       'mm-test',
       silentLogger,
     );
     await expect(conn.start()).rejects.toThrow(/none provided/);
-  });
-
-  it('send() returns ChannelError with not-implemented message', async () => {
-    const conn = new MattermostConnector(
-      { baseUrl: 'https://example.com', token: 'pat-xxx' },
-      'mm-test',
-      silentLogger,
-    );
-    await conn.start();
-    const r = await conn.send('channel:root', { body: 'hi' });
-    expect(r.isErr()).toBe(true);
-    expect(r._unsafeUnwrapErr().message).toMatch(/not implemented/);
-    await conn.stop();
-  });
-
-  it('onMessage() stores a handler that is callable from tests', () => {
-    const conn = new MattermostConnector(
-      { baseUrl: 'https://example.com', token: 'pat-xxx' },
-      'mm-test',
-      silentLogger,
-    );
-    const handler = vi.fn();
-    conn.onMessage(handler);
-    expect(conn.hasHandlerForTesting()).toBe(true);
-  });
-
-  it('start() is idempotent across repeat calls', async () => {
-    const conn = new MattermostConnector(
-      { baseUrl: 'https://example.com', token: 'pat-xxx' },
-      'mm-test',
-      silentLogger,
-    );
-    await conn.start();
-    await expect(conn.start()).resolves.toBeUndefined();
-    await conn.stop();
   });
 
   it('stop() is idempotent when never started', async () => {
@@ -191,9 +143,19 @@ describe('MattermostConnector skeleton', () => {
     );
     await expect(conn.stop()).resolves.toBeUndefined();
   });
+
+  it('onMessage() stores a handler that is callable from tests', () => {
+    const conn = new MattermostConnector(
+      { baseUrl: 'https://example.com', token: 'pat-xxx' },
+      'mm-test',
+      silentLogger,
+    );
+    conn.onMessage(() => undefined);
+    expect(conn.hasHandlerForTesting()).toBe(true);
+  });
 });
 
-describe('markdownToMattermost (skeleton-mode format)', () => {
+describe('markdownToMattermost', () => {
   it('escapes plain-text @username with backticks', () => {
     expect(markdownToMattermost('hi @alice and @bob.dev')).toBe(
       'hi `@alice` and `@bob.dev`',

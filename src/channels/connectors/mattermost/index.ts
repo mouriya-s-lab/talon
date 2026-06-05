@@ -2,7 +2,10 @@
  * Mattermost channel connector — public surface.
  */
 
-export { MattermostConnector } from './mattermost-connector.js';
+export {
+  MattermostConnector,
+  type MattermostConnectorTestHooks,
+} from './mattermost-connector.js';
 export { markdownToMattermost } from './mattermost-format.js';
 export {
   parseMattermostAuth,
@@ -15,3 +18,24 @@ export {
   type MattermostUser,
   type MattermostWsFrame,
 } from './mattermost-types.js';
+export {
+  parsePostedFrame,
+  projectToInboundEvent,
+  type ParsedPostedFrame,
+} from './mattermost-inbound.js';
+export {
+  createMattermostRestClient,
+  deriveWebsocketUrl,
+  normalizeBaseUrl,
+  type MattermostRestClient,
+  type RestClientOptions,
+  type CreatePostInput,
+  type UploadFileInput,
+} from './mattermost-rest.js';
+export {
+  MattermostWsClient,
+  defaultWsFactory,
+  type WsClientOptions,
+  type WsFactory,
+  type WsLike,
+} from './mattermost-ws.js';
