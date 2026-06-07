@@ -16,6 +16,14 @@
  *                                  boundary. The escape applies in DM and
  *                                  whitelisted channels too, but a match
  *                                  there is moot because they already admit.
+ * - `respondToAllChannels: bool` — admit every public/private channel post
+ *                                  (`O`/`P`) with no whitelist or mention
+ *                                  required ("member = listen"). Direct
+ *                                  (`D`) and group (`G`) messages are not
+ *                                  admitted by this flag (`D` stays gated by
+ *                                  `allowDirectMessages`).
+ *
+ * Order: whitelist → DM → mention → all-channels. The first admit wins.
  *
  * Decisions are exposed as a typed `MattermostTriageDecision` so callers
  * (connector + tests) can assert on the reason.
@@ -36,7 +44,7 @@ export interface TriageInput {
 export interface TriageContext {
   readonly config: Pick<
     MattermostChannelConfig,
-    'channels' | 'allowDirectMessages' | 'requireMention'
+    'channels' | 'allowDirectMessages' | 'requireMention' | 'respondToAllChannels'
   >;
   readonly selfUsername: string | undefined;
 }
@@ -56,10 +64,11 @@ export function decideTriage(
   const whitelist = ctx.config.channels ?? [];
   const allowDm = ctx.config.allowDirectMessages ?? false;
   const requireMention = ctx.config.requireMention ?? false;
+  const respondToAllChannels = ctx.config.respondToAllChannels ?? false;
 
   // Edge: no flag turned on. Always drop with a distinguishable reason so
   // the caller can warn once at startup.
-  if (whitelist.length === 0 && !allowDm && !requireMention) {
+  if (whitelist.length === 0 && !allowDm && !requireMention && !respondToAllChannels) {
     return { admit: false, reason: 'all-flags-off' };
   }
 
@@ -68,6 +77,13 @@ export function decideTriage(
   }
   if (allowDm && input.channelType === 'D') {
     return { admit: true, reason: 'direct-message' };
+  }
+  // "Member = listen": admit every public/private channel post (`O`/`P`).
+  // Direct (`D`) and group (`G`) messages are DM-family conversations, not
+  // channels — `D` stays gated by `allowDirectMessages`, and `G` is not
+  // auto-admitted here (whitelist/mention still apply to it).
+  if (respondToAllChannels && (input.channelType === 'O' || input.channelType === 'P')) {
+    return { admit: true, reason: 'all-channels' };
   }
   if (requireMention && ctx.selfUsername && hasMention(input.message, ctx.selfUsername)) {
     return { admit: true, reason: 'mention' };

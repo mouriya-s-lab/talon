@@ -239,7 +239,8 @@ describe('MattermostConnector — WS posted → InboundEvent', () => {
 
     expect(h.inboundEvents.length).toBe(1);
     const event = h.inboundEvents[0];
-    expect(event.externalThreadId).toBe('channel-x:post-1');
+    // Top-level post (empty root_id) → flat per-channel key (no `:`).
+    expect(event.externalThreadId).toBe('channel-x');
     expect(event.senderId).toBe('user-other');
     expect(event.idempotencyKey).toBe('post-1');
     expect(event.content).toBe('hello agent');
@@ -275,6 +276,30 @@ describe('MattermostConnector — WS posted → InboundEvent', () => {
     await new Promise<void>((resolve) => queueMicrotask(resolve));
     expect(h.inboundEvents.length).toBe(1);
     expect(h.inboundEvents[0].senderId).toBe('user-other');
+
+    await h.conn.stop();
+  });
+
+  it('drops system_* posts (joins/leaves) before the handler', async () => {
+    const h = makeHarness();
+    await h.conn.start();
+
+    h.fakeWs.injectMessage({
+      event: 'posted',
+      data: {
+        post: JSON.stringify({
+          ...POST_BASE,
+          id: 'post-join',
+          message: 'user-other joined the channel.',
+          type: 'system_join_channel',
+        }),
+        channel_type: 'O',
+        sender_name: '@other',
+      },
+    });
+    await new Promise<void>((resolve) => queueMicrotask(resolve));
+    await new Promise<void>((resolve) => queueMicrotask(resolve));
+    expect(h.inboundEvents.length).toBe(0);
 
     await h.conn.stop();
   });

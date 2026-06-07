@@ -7,9 +7,11 @@
  *    off the connector emits zero events and logs a one-shot warning on
  *    `start()` so the operator notices.
  *  - Real outbound `send()`:
- *      1. Decode `externalThreadId` = `channel_id:root_or_post_id`.
+ *      1. Decode `externalThreadId` — `channel_id` (flat reply) or
+ *         `channel_id:root_id` (threaded reply inside a native thread).
  *      2. If `output.attachments`, upload via `POST /files`, gather file_ids.
- *      3. `POST /posts` with `channel_id` / `message` / `root_id` / `file_ids`.
+ *      3. `POST /posts` with `channel_id` / `message` / optional `root_id`
+ *         (omitted for flat replies) / `file_ids`.
  *
  * Inbound REST + WS handshake came from `#3`. Skeleton + trunk-patches
  * came from `#2`.
@@ -197,10 +199,10 @@ export class MattermostConnector implements ChannelConnector {
   /**
    * Send an `AgentOutput` to a Mattermost channel / thread.
    *
-   * `externalThreadId` is encoded `channel_id:root_or_post_id` (see
-   * `projectToInboundEvent`). The trailing segment is used as `root_id` on
-   * the outgoing post, which threads the reply correctly for posts that
-   * originated from any inbound event.
+   * `externalThreadId` is either `channel_id` (flat reply into the channel /
+   * DM main feed) or `channel_id:root_id` (threaded reply inside a native
+   * thread) — see `projectToInboundEvent` / `decodeExternalThreadId`. When a
+   * `root_id` is present it threads the reply; otherwise the post is flat.
    *
    * Returns `ok` when the post lands, otherwise an `Err(ChannelError)`
    * carrying the HTTP error or attachment-upload failure.
@@ -299,6 +301,17 @@ export class MattermostConnector implements ChannelConnector {
     const parsed = parsePostedFrame(frame);
     if (!parsed) return;
 
+    // Drop Mattermost system posts (joins, leaves, header/purpose changes,
+    // …). They carry a `system_*` type and are not human messages, so the
+    // agent must not reply to them even in "respond to all" mode.
+    if (parsed.post.type && parsed.post.type.startsWith('system_')) {
+      this.logger.debug(
+        { channelName: this.name, postId: parsed.post.id, postType: parsed.post.type },
+        'mattermost: dropped system post',
+      );
+      return;
+    }
+
     if (parsed.post.user_id === this.selfUserId) {
       // Self-echo: drop before triage runs so we don't even log a triage
       // decision for our own posts.
@@ -361,13 +374,14 @@ export class MattermostConnector implements ChannelConnector {
     const allOff =
       (!c.channels || c.channels.length === 0) &&
       !c.allowDirectMessages &&
-      !c.requireMention;
+      !c.requireMention &&
+      !c.respondToAllChannels;
     if (allOff) {
       this.logger.warn(
         { channelName: this.name },
         'mattermost: triage flags all off — connector will drop EVERY inbound post. ' +
-          'Set at least one of `channels` / `allowDirectMessages` / `requireMention` ' +
-          'to receive any messages.',
+          'Set at least one of `channels` / `allowDirectMessages` / `requireMention` / ' +
+          '`respondToAllChannels` to receive any messages.',
       );
     }
   }
@@ -390,18 +404,28 @@ export class MattermostConnector implements ChannelConnector {
 // ---------------------------------------------------------------------------
 
 /**
- * Decode `externalThreadId = "channel_id:root_or_post_id"` into the two
- * Mattermost identifiers. Returns null when the encoding is wrong — the
- * caller surfaces this as `ChannelError`.
+ * Decode an `externalThreadId` into the target channel and optional thread
+ * root. Two encodings (see `projectToInboundEvent`):
  *
- * Exported for tests; `:` is the canonical delimiter chosen in
- * `projectToInboundEvent`.
+ * - `"channel_id"` (no `:`)        → `{channelId, rootId: undefined}`.
+ *   The reply is posted flat (no `root_id`) into the channel/DM, so it
+ *   shows in the main feed even when the server forces CollapsedThreads on.
+ * - `"channel_id:root_id"`         → `{channelId, rootId}`.
+ *   The reply threads under `root_id` (post originated inside a thread).
+ *
+ * Returns null when the encoding is malformed (empty channel id, or empty
+ * root after a `:`); the caller surfaces this as `ChannelError`.
+ *
+ * Exported for tests; `:` is the canonical delimiter.
  */
 export function decodeExternalThreadId(
   externalThreadId: string,
-): { channelId: string; rootId: string } | null {
+): { channelId: string; rootId: string | undefined } | null {
   const idx = externalThreadId.indexOf(':');
-  if (idx === -1) return null;
+  if (idx === -1) {
+    if (externalThreadId.length === 0) return null;
+    return { channelId: externalThreadId, rootId: undefined };
+  }
   const channelId = externalThreadId.slice(0, idx);
   const rootId = externalThreadId.slice(idx + 1);
   if (channelId.length === 0 || rootId.length === 0) return null;

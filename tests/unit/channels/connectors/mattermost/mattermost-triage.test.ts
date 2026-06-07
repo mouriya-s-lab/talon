@@ -69,6 +69,49 @@ describe('decideTriage — all flags off → drop', () => {
   });
 });
 
+describe('decideTriage — respondToAllChannels', () => {
+  const ALL_CH = {
+    channels: [],
+    allowDirectMessages: false,
+    requireMention: false,
+    respondToAllChannels: true,
+  };
+
+  it('admits any non-DM channel post with reason=all-channels', () => {
+    const d = decideTriage(
+      { channelId: 'C9', channelType: 'O', message: 'no mention here' },
+      { config: ALL_CH, selfUsername: 'me' },
+    );
+    expect(d).toEqual({ admit: true, reason: 'all-channels' });
+  });
+
+  it('admits private channels (P) too', () => {
+    const d = decideTriage(
+      { channelId: 'C9', channelType: 'P', message: 'hi' },
+      { config: ALL_CH, selfUsername: 'me' },
+    );
+    expect(d).toEqual({ admit: true, reason: 'all-channels' });
+  });
+
+  it('does NOT admit direct (D) or group (G) messages via respondToAllChannels', () => {
+    for (const t of ['D', 'G'] as const) {
+      const d = decideTriage(
+        { channelId: 'X1', channelType: t, message: 'hi' },
+        { config: ALL_CH, selfUsername: 'me' },
+      );
+      expect(d).toEqual({ admit: false, reason: 'no-match' });
+    }
+  });
+
+  it('counts toward the all-flags-off check (on → not all-off)', () => {
+    const d = decideTriage(
+      { channelId: 'C9', channelType: 'O', message: 'x' },
+      { config: ALL_CH, selfUsername: 'me' },
+    );
+    expect(d.admit).toBe(true);
+  });
+});
+
 describe('decideTriage — whitelist channel', () => {
   it('admits when channelId is in `channels`', () => {
     const d = decideTriage(

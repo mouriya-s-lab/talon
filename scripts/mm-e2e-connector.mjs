@@ -170,8 +170,10 @@ if (replyResult.isErr?.()) {
 }
 log('connector.send() ok');
 
-// Read the channel posts back. The reply should be there, threaded under
-// root_id = human post id (since externalThreadId = channel:humanPostId).
+// Read the channel posts back. The human post is top-level, so the reply
+// is posted FLAT (no root_id, externalThreadId = bare channel id) and lands
+// in the channel main feed — visible even when the server forces
+// CollapsedThreads on.
 await new Promise((r) => setTimeout(r, 1_000));
 const channelPostsResp = await getJson(
   `${baseUrl}/api/v4/channels/${channel.id}/posts?per_page=20`,
@@ -192,8 +194,8 @@ if (!agentReply) {
   process.exit(1);
 }
 log(`agent reply found: id=${agentReply.id} root_id=${agentReply.root_id} message="${agentReply.message}"`);
-if (agentReply.root_id !== humanPost.body.id) {
-  console.error(`[e2e] FAIL: agent reply root_id=${agentReply.root_id} != humanPost.id=${humanPost.body.id}`);
+if (agentReply.root_id) {
+  console.error(`[e2e] FAIL: agent reply to top-level post should be flat (empty root_id) but was root_id=${agentReply.root_id}`);
   await connector.stop();
   process.exit(1);
 }
@@ -218,4 +220,4 @@ if (selfEchoSeen.length !== 0) {
   console.error(`[e2e] FAIL: self-echo leaked, saw ${selfEchoSeen.length} event(s) for agent's own reply`);
   process.exit(1);
 }
-console.log('[e2e] PASS: triage admitted whitelisted human post; agent reply landed with correct root_id and @-escape; self-echo dropped.');
+console.log('[e2e] PASS: triage admitted whitelisted human post; agent reply landed flat in the channel main feed with @-escape; self-echo dropped.');

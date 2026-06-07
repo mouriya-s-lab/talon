@@ -113,7 +113,7 @@ Wait for the user to provide:
 
 Talon's Mattermost connector defaults to **drop everything** because a
 user account can see every channel and DM in every team it has joined.
-You must explicitly opt in to at least one of three triage flags before
+You must explicitly opt in to at least one of four triage flags before
 the connector emits any inbound event:
 
 | Flag | Effect |
@@ -121,10 +121,19 @@ the connector emits any inbound event:
 | `channels: [<id>, ...]` | Admit `posted` events from these channel IDs |
 | `allowDirectMessages: true` | Admit any DM (channel type `D`) sent to the agent account |
 | `requireMention: true` | Admit any post whose body contains `@<agent-username>` (plain text, not in code) |
+| `respondToAllChannels: true` | "Member = listen": admit every post in any non-DM channel the agent account is a member of, no whitelist/mention needed. Scope is controlled by which channels the account is added to. |
 
-Multiple flags can be combined — admit if ANY flag matches.
+Multiple flags can be combined — admit if ANY flag matches. Mattermost
+`system_*` posts (joins/leaves/header changes) are always dropped, so the
+agent never replies to "X joined the channel" noise.
 
-Ask the user **all three** questions, one at a time:
+**Reply placement:** replies to a top-level message are posted **flat** in
+the channel/DM main feed (no `root_id`) so they're visible even when the
+server forces `CollapsedThreads` on; only a message already inside a native
+Mattermost thread gets a threaded reply.
+
+Ask the user the triage questions, one at a time (the fourth only if they
+want "respond to everything in joined channels"):
 
 1. **"Do you want the agent to respond in specific channels (whitelist)?
    If yes, give me the channel IDs."**
@@ -144,7 +153,12 @@ Ask the user **all three** questions, one at a time:
 3. **"Do you want the agent to respond only when @-mentioned in shared
    channels? If yes, what is the agent's username?"**
 
-If the user answers "no" to all three, refuse to continue — the connector
+4. **"Or do you want the agent to respond to *every* message in *any*
+   channel it's added to (no @ needed)?"** — if yes, set
+   `respondToAllChannels: true` and control scope purely by channel
+   membership.
+
+If the user answers "no" to all four, refuse to continue — the connector
 would warn-and-drop everything at runtime. Loop back to question 1.
 
 ## Phase 5: Add the channel
@@ -189,6 +203,18 @@ config:
   channels: []
   allowDirectMessages: false
   requireMention: true
+```
+
+Example — respond to everything in any joined channel + DMs (no @ needed):
+
+```yaml
+config:
+  baseUrl: ${MATTERMOST_BASE_URL}
+  token: ${MATTERMOST_TOKEN}
+  channels: []
+  allowDirectMessages: true
+  requireMention: false
+  respondToAllChannels: true
 ```
 
 Tell the user to add to `.env`:
@@ -243,8 +269,9 @@ journalctl --user -u talond -f
 
 | Problem | Fix |
 |---------|-----|
-| `triage flags all off` warning at startup | Add at least one of `channels` / `allowDirectMessages` / `requireMention` (Phase 4). |
-| Agent never responds in a channel it should | Check the channel ID is in `channels` exactly (case-sensitive). Or rely on `requireMention` and confirm the message contains `@<exact-agent-username>` outside of code blocks. |
+| `triage flags all off` warning at startup | Add at least one of `channels` / `allowDirectMessages` / `requireMention` / `respondToAllChannels` (Phase 4). |
+| Agent never responds in a channel it should | Confirm the agent account is a **member** of the channel (the WS only delivers posts for member channels). Then check the channel ID is in `channels` (case-sensitive), or set `respondToAllChannels: true`, or rely on `requireMention` with `@<exact-agent-username>` outside code blocks. |
+| Reply landed in a thread / not visible in the channel | The server forces `CollapsedThreads` on and the post was inside a native thread. Top-level messages get flat replies; this only affects messages already in a thread. |
 | `/users/me failed` at startup | PAT is invalid or expired, or `baseUrl` is wrong. Reissue token; verify base URL matches the server. |
 | `WebSocket auth FAIL` at startup | PAT is rejected by WS auth. Often means PAT was revoked or the user account was disabled. |
 | Repeated reconnects in logs | Server cuts WS — usually network or server-side. The connector backs off exponentially up to 60s. |
@@ -265,6 +292,7 @@ channels:
       channels: []                        # Whitelist channel IDs
       allowDirectMessages: false          # Admit all DMs to the agent account
       requireMention: false               # Admit non-DM posts that @-mention the agent
+      respondToAllChannels: false         # Admit every post in any member channel (no @ needed)
       heartbeatIntervalMs: 30000          # Optional WS heartbeat (default 30s)
       reconnectInitialBackoffMs: 1000     # Optional reconnect tuning
       reconnectMaxBackoffMs: 60000
@@ -282,11 +310,17 @@ exactly one. Empty strings are treated as unset.
 - Self-echo filter: `GET /users/me` is called at startup and the user id
   is cached; any inbound post with `user_id === self_id` is dropped
   before triage runs.
-- Triage runs after self-echo. With all three flags off the connector
+- Mattermost `system_*` posts (joins/leaves/header changes) are dropped
+  right after parsing, before self-echo and triage.
+- Triage runs after self-echo. With all four flags off the connector
   drops everything and warns once at startup. Multiple flags are OR'd.
-- Outbound `send()` decodes `channel_id:root_or_post_id` from the
-  pipeline's `externalThreadId` so replies thread under the right post
-  (compatible with Mattermost's `root_id` thread model).
+  `respondToAllChannels` admits every non-DM member-channel post; DMs stay
+  gated by `allowDirectMessages`.
+- Outbound `send()` decodes the pipeline's `externalThreadId`: a bare
+  `channel_id` posts a **flat** reply into the channel/DM main feed, while
+  `channel_id:root_id` threads the reply inside a native Mattermost thread.
+  Top-level inbound messages produce the flat form so replies stay visible
+  even when the server forces `CollapsedThreads` on.
 - Markdown is mostly passthrough; plain-text `@username` is wrapped in
   backticks to avoid accidentally paging real users. Mentions inside
   code regions are left alone.

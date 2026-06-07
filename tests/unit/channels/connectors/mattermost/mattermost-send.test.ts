@@ -234,9 +234,23 @@ describe('MattermostConnector.send()', () => {
     await h.conn.stop();
   });
 
-  it('rejects malformed externalThreadId', async () => {
+  it('posts flat (no root_id) for a bare channel_id externalThreadId', async () => {
+    const h = await makeStartedHarness({ channels: ['channel-x'] });
+    const r = await h.conn.send('channel-x', { body: 'hello' });
+    expect(r.isOk()).toBe(true);
+    expect(h.rest.createPostCalls.length).toBe(1);
+    expect(h.rest.createPostCalls[0]).toEqual({
+      channel_id: 'channel-x',
+      message: 'hello',
+      root_id: undefined,
+      file_ids: undefined,
+    });
+    await h.conn.stop();
+  });
+
+  it('rejects malformed externalThreadId (empty channel id)', async () => {
     const h = await makeStartedHarness({ channels: ['c'] });
-    const r = await h.conn.send('no-colon', { body: 'x' });
+    const r = await h.conn.send(':root-only', { body: 'x' });
     expect(r.isErr()).toBe(true);
     expect(r._unsafeUnwrapErr().message).toMatch(/malformed externalThreadId/);
     expect(h.rest.createPostCalls.length).toBe(0);
@@ -295,7 +309,8 @@ describe('MattermostConnector — triage integration', () => {
     h.ws.injectMessage(postedFrame());
     await drain();
     expect(h.inbound.length).toBe(1);
-    expect(h.inbound[0].externalThreadId).toBe('channel-x:post-from-human');
+    // Top-level human post (empty root_id) → flat per-channel key.
+    expect(h.inbound[0].externalThreadId).toBe('channel-x');
     await h.conn.stop();
   });
 

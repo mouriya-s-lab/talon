@@ -290,7 +290,7 @@ log('✓ row 4 (inbound): @mention post in non-whitelist channel surfaced');
 
 log('======== Phase 4: agent replies via connector.send() ========');
 
-// Reply to A in whitelist (verify thread root). Row 2 outcome.
+// Reply to A in whitelist (verify flat reply in main feed). Row 2 outcome.
 const eventA = inbound.find((e) => e.idempotencyKey === postA.body.id);
 const replyABody = `reply to whitelist ${postA.body.id.slice(0, 6)}`;
 const sendA = await connector.send(eventA.externalThreadId, { body: replyABody });
@@ -313,14 +313,17 @@ log('✓ all three replies sent');
 
 await new Promise((r) => setTimeout(r, 1500));
 
-// Read back channel A posts to confirm row 2 (root_id) + format() @ escape.
+// Read back channel A posts to confirm row 2 (flat reply in main feed) +
+// format() @ escape. postA is a top-level message, so the connector keys
+// the whole channel as one conversation and replies flat (no root_id) so
+// the reply is visible even when the server forces CollapsedThreads on.
 const aPostsResp = await getJson(`${baseUrl}/api/v4/channels/${whitelistChannel.id}/posts?per_page=20`, agent.token);
 checkResp('GET channel A posts', aPostsResp);
 const aPosts = Object.values(aPostsResp.body.posts ?? {});
 const replyA = aPosts.find((p) => p.user_id === agent.user.id && p.message === replyABody);
 expect(replyA, 'agent reply to A not found in whitelist channel');
-expect(replyA.root_id === postA.body.id, `row 2: agent reply root_id=${replyA.root_id} != humanA.id=${postA.body.id}`);
-log(`✓ row 2: agent reply in whitelist channel threaded under human post (root_id=${replyA.root_id})`);
+expect(!replyA.root_id, `row 2: agent reply to top-level post should be flat (root_id empty) but was root_id=${replyA.root_id}`);
+log(`✓ row 2: agent reply posted flat in whitelist channel main feed (root_id empty)`);
 
 // Read back DM channel for row 3 visible result.
 const bPostsResp = await getJson(`${baseUrl}/api/v4/channels/${dmChannel.id}/posts?per_page=20`, agent.token);
