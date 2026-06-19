@@ -138,8 +138,17 @@ function makeHarness(
     uploadFiles: () => Promise.reject(new Error('not used')),
   };
 
+  // The triage layer (added by child #4) defaults to "drop everything when
+  // no flag is set". These tests focus on the REST + WS handshake and the
+  // posted→InboundEvent path, not triage — so they whitelist the channel
+  // POST_BASE uses to keep the path exercisable. Triage itself is covered
+  // in mattermost-triage.test.ts + mattermost-send.test.ts.
   const conn = new MattermostConnector(
-    { baseUrl: 'https://mm.example.com', token: 'pat-xxx' },
+    {
+      baseUrl: 'https://mm.example.com',
+      token: 'pat-xxx',
+      channels: ['channel-x'],
+    },
     overrides.name ?? 'mm-test',
     silentLogger,
     {
@@ -230,7 +239,8 @@ describe('MattermostConnector — WS posted → InboundEvent', () => {
 
     expect(h.inboundEvents.length).toBe(1);
     const event = h.inboundEvents[0];
-    expect(event.externalThreadId).toBe('channel-x:post-1');
+    // Top-level post (empty root_id) → flat per-channel key (no `:`).
+    expect(event.externalThreadId).toBe('channel-x');
     expect(event.senderId).toBe('user-other');
     expect(event.idempotencyKey).toBe('post-1');
     expect(event.content).toBe('hello agent');
@@ -266,6 +276,30 @@ describe('MattermostConnector — WS posted → InboundEvent', () => {
     await new Promise<void>((resolve) => queueMicrotask(resolve));
     expect(h.inboundEvents.length).toBe(1);
     expect(h.inboundEvents[0].senderId).toBe('user-other');
+
+    await h.conn.stop();
+  });
+
+  it('drops system_* posts (joins/leaves) before the handler', async () => {
+    const h = makeHarness();
+    await h.conn.start();
+
+    h.fakeWs.injectMessage({
+      event: 'posted',
+      data: {
+        post: JSON.stringify({
+          ...POST_BASE,
+          id: 'post-join',
+          message: 'user-other joined the channel.',
+          type: 'system_join_channel',
+        }),
+        channel_type: 'O',
+        sender_name: '@other',
+      },
+    });
+    await new Promise<void>((resolve) => queueMicrotask(resolve));
+    await new Promise<void>((resolve) => queueMicrotask(resolve));
+    expect(h.inboundEvents.length).toBe(0);
 
     await h.conn.stop();
   });
@@ -306,12 +340,17 @@ describe('MattermostConnector lifecycle', () => {
     expect(h.conn.getAuthKindForTesting()).toBeUndefined();
   });
 
-  it('send() still returns not-implemented after #3 wiring', async () => {
-    const h = makeHarness();
-    await h.conn.start();
-    const r = await h.conn.send('channel-x:post-1', { body: 'hi' });
+  it('send() rejects when called before start()', async () => {
+    const { conn } = await (async (): Promise<{ conn: MattermostConnector }> => {
+      const c = new MattermostConnector(
+        { baseUrl: 'https://mm.example.com', token: 'pat-xxx' },
+        'mm-test-pre-start',
+        silentLogger,
+      );
+      return { conn: c };
+    })();
+    const r = await conn.send('channel-x:post-1', { body: 'hi' });
     expect(r.isErr()).toBe(true);
-    expect(r._unsafeUnwrapErr().message).toMatch(/not implemented/);
-    await h.conn.stop();
+    expect(r._unsafeUnwrapErr().message).toMatch(/before start/);
   });
 });
