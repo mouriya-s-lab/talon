@@ -58,9 +58,18 @@ export function parsePostedFrame(frame: MattermostWsFrame): ParsedPostedFrame | 
  * Build an `InboundEvent` from a parsed posted frame.
  *
  * Thread mapping:
- * - `externalThreadId = "{channel_id}:{root_id || post_id}"`
- *   so top-level posts seed a new thread keyed by their own id, and replies
- *   inherit the root.
+ * - Top-level post (empty `root_id`): `externalThreadId = "{channel_id}"`.
+ *   The whole channel (or DM) is one ongoing talon conversation, and the
+ *   reply is posted flat (no `root_id`) so it lands in the main channel
+ *   feed. This matters because Mattermost servers with `CollapsedThreads`
+ *   forced on hide threaded replies from the center feed, which makes a
+ *   threaded bot reply look like it never answered in the channel.
+ * - Reply inside an existing Mattermost thread (non-empty `root_id`):
+ *   `externalThreadId = "{channel_id}:{root_id}"`, so the agent answers
+ *   inside that same native thread.
+ *
+ * `decodeExternalThreadId` in the connector reverses this: a value with no
+ * `:` decodes to `{channelId, rootId: undefined}` (flat reply).
  *
  * Self-echo filter:
  * - When `post.user_id === selfUserId`, returns null. The caller drops.
@@ -76,13 +85,14 @@ export function projectToInboundEvent(
   if (ctx.selfUserId && parsed.post.user_id === ctx.selfUserId) {
     return null;
   }
-  const root = parsed.post.root_id && parsed.post.root_id.length > 0
-    ? parsed.post.root_id
-    : parsed.post.id;
+  const inThread = parsed.post.root_id.length > 0;
+  const externalThreadId = inThread
+    ? `${parsed.post.channel_id}:${parsed.post.root_id}`
+    : parsed.post.channel_id;
   return {
     channelType: ctx.channelType,
     channelName: ctx.channelName,
-    externalThreadId: `${parsed.post.channel_id}:${root}`,
+    externalThreadId,
     senderId: parsed.post.user_id,
     idempotencyKey: parsed.post.id,
     content: parsed.post.message,
@@ -109,5 +119,8 @@ function isPost(v: unknown): v is MattermostPost {
   if (typeof o['create_at'] !== 'number') return false;
   // Mattermost always sends root_id as a string (empty for top-level posts).
   if (typeof o['root_id'] !== 'string') return false;
+  // `type` is optional but, when present, must be a string — the connector
+  // calls `.startsWith('system_')` on it to drop system posts.
+  if (o['type'] !== undefined && typeof o['type'] !== 'string') return false;
   return true;
 }

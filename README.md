@@ -76,6 +76,7 @@ running from a source clone as a systemd service? See
 - **Discord** — Gateway events with REST API, rate limit handling _(inbound not yet implemented)_
 - **WhatsApp** — WhatsApp Web bridge via Baileys, supports dedicated number or self-chat mode
 - **Email** — IMAP polling + SMTP send, thread tracking via In-Reply-To headers _(not yet tested)_
+- **Mattermost** — REST + WebSocket via a real user-account PAT (not a bot integration). Default-deny triage with four opt-in flags: whitelist `channels`, `allowDirectMessages`, `requireMention`, and `respondToAllChannels` ("member = listen": reply to every post in any joined channel, no @ needed). `system_*` posts (joins/leaves) are dropped, and replies to top-level messages are posted flat in the channel main feed (visible even when the server forces `CollapsedThreads` on). See [`.claude/skills/add-mattermost/SKILL.md`](.claude/skills/add-mattermost/SKILL.md) for setup, including the strong recommendation to use a dedicated agent account rather than your own.
 
 ### Agent System
 

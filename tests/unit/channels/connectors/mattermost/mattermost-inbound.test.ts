@@ -3,10 +3,10 @@
  *
  * Covers:
  * - `parsePostedFrame` accepts well-formed frames and rejects malformed ones.
- * - `projectToInboundEvent` builds `channel_id:root_id` correctly, falls back
- *   to `channel_id:post_id` for top-level posts (empty root_id), populates
- *   idempotencyKey/timestamp/raw, and drops self-echo when `post.user_id ===
- *   selfUserId`.
+ * - `projectToInboundEvent` builds `channel_id:root_id` for posts already in
+ *   a native thread, and a bare `channel_id` (flat reply) for top-level
+ *   posts (empty root_id), populates idempotencyKey/timestamp/raw, and drops
+ *   self-echo when `post.user_id === selfUserId`.
  *
  * These tests do not touch fetch / WS / file system.
  */
@@ -91,14 +91,17 @@ describe('projectToInboundEvent', () => {
     };
   }
 
-  it('builds externalThreadId = channel_id:post_id for top-level posts', () => {
+  it('builds externalThreadId = channel_id (flat) for top-level posts', () => {
     const event = projectToInboundEvent(asParsed(POST_BASE), {
       channelType: 'mattermost',
       channelName: 'mm-test',
       selfUserId: 'self-id',
     });
     expect(event).not.toBeNull();
-    expect(event!.externalThreadId).toBe('channel-x:post-1');
+    // Top-level posts key the whole channel/DM as one conversation and reply
+    // flat (no `:` → no root_id), so the reply lands in the main feed even
+    // when the server forces CollapsedThreads on.
+    expect(event!.externalThreadId).toBe('channel-x');
   });
 
   it('builds externalThreadId = channel_id:root_id for thread replies', () => {

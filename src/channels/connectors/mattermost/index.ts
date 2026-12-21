@@ -4,8 +4,15 @@
 
 export {
   MattermostConnector,
+  decodeExternalThreadId,
   type MattermostConnectorTestHooks,
 } from './mattermost-connector.js';
+export {
+  decideTriage,
+  hasMention,
+  type TriageInput,
+  type TriageContext,
+} from './mattermost-triage.js';
 export { markdownToMattermost } from './mattermost-format.js';
 export {
   parseMattermostAuth,

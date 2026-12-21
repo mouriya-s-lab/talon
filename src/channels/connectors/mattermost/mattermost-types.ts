@@ -49,6 +49,18 @@ export interface MattermostChannelConfig {
    * (word-boundary, plain text only) admits, regardless of channel.
    */
   requireMention?: boolean;
+  /**
+   * When true, every post in any public/private channel (`O`/`P`) the
+   * account is a member of admits, with no whitelist or mention required
+   * ("member = listen"). The WebSocket only delivers `posted` events for
+   * member channels, so this effectively means "respond to everything in
+   * every channel I'm in". Direct (`D`) and group (`G`) messages are NOT
+   * admitted by this flag — `D` stays gated by `allowDirectMessages`.
+   * Self-echo and `system_*` posts are still filtered before triage. Use
+   * with care: the agent will reply to every human (and bot) message in
+   * those channels.
+   */
+  respondToAllChannels?: boolean;
 
   /**
    * Optional WebSocket heartbeat interval in ms. Default 30000.
@@ -125,7 +137,10 @@ export function parseMattermostAuth(
  * pipeline. Carried in debug logs and assertable from tests.
  */
 export type MattermostTriageDecision =
-  | { readonly admit: true; readonly reason: 'whitelisted-channel' | 'direct-message' | 'mention' }
+  | {
+      readonly admit: true;
+      readonly reason: 'whitelisted-channel' | 'direct-message' | 'mention' | 'all-channels';
+    }
   | { readonly admit: false; readonly reason: 'all-flags-off' | 'no-match' | 'self-echo' };
 
 // ---------------------------------------------------------------------------
@@ -150,6 +165,13 @@ export interface MattermostPost {
   readonly root_id: string;
   readonly message: string;
   readonly file_ids?: readonly string[];
+  /**
+   * Post type. Empty string for normal user messages; `system_*` for
+   * channel system events (joins, leaves, header changes, …). The connector
+   * drops `system_*` posts so the agent doesn't reply to "X joined the
+   * channel" noise.
+   */
+  readonly type?: string;
 }
 
 /** Subset of `User` returned by /users/me. */
