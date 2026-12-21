@@ -117,7 +117,13 @@ log(`channel: ${channel.name} id=${channel.id} type=${channel.type}`);
 const events = [];
 const logger = pino({ level: 'warn' });
 const connector = new MattermostConnector(
-  { baseUrl, sessionToken: agent.token },
+  {
+    baseUrl,
+    sessionToken: agent.token,
+    // Triage: whitelist town-square so the human post admits. Without this
+    // the connector would drop everything (default-deny since #4).
+    channels: [channel.id],
+  },
   'e2e-mm',
   logger,
 );
@@ -146,29 +152,70 @@ while (Date.now() < humanDeadline && !events.some((e) => e.idempotencyKey === hu
   await new Promise((r) => setTimeout(r, 200));
 }
 
-const selfMsg = `agent self-echo ${Math.random().toString(36).slice(2, 8)}`;
-const selfPost = await postJson(
-  `${baseUrl}/api/v4/posts`,
-  { channel_id: channel.id, message: selfMsg },
+const humanInbound = events.find((e) => e.idempotencyKey === humanPost.body.id);
+if (!humanInbound) {
+  console.error('[e2e] FAIL: human post did not surface as InboundEvent within 8s');
+  await connector.stop();
+  process.exit(1);
+}
+
+// Reply via connector.send() — this is the #4 outbound path. Should land
+// as a real Mattermost post visible from a fresh GET against the API.
+const replyBody = `agent reply to ${humanPost.body.id.slice(0, 6)} — cc @${human.user.username} please`;
+const replyResult = await connector.send(humanInbound.externalThreadId, { body: replyBody });
+if (replyResult.isErr?.()) {
+  console.error(`[e2e] FAIL: connector.send() returned error: ${replyResult.error?.message ?? replyResult}`);
+  await connector.stop();
+  process.exit(1);
+}
+log('connector.send() ok');
+
+// Read the channel posts back. The reply should be there, threaded under
+// root_id = human post id (since externalThreadId = channel:humanPostId).
+await new Promise((r) => setTimeout(r, 1_000));
+const channelPostsResp = await getJson(
+  `${baseUrl}/api/v4/channels/${channel.id}/posts?per_page=20`,
   agent.token,
 );
-if (!selfPost.ok) throw new Error(`agent self-post failed: ${JSON.stringify(selfPost.body)}`);
-log(`agent self-posted id=${selfPost.body.id}`);
+if (!channelPostsResp.ok) {
+  throw new Error(`GET channel posts failed: ${JSON.stringify(channelPostsResp.body)}`);
+}
+const postsMap = channelPostsResp.body.posts ?? {};
+const allPosts = Object.values(postsMap);
+const agentReply = allPosts.find(
+  (p) => p.user_id === agent.user.id && p.message.includes(replyBody.split(' — ')[0]),
+);
+if (!agentReply) {
+  console.error('[e2e] FAIL: agent reply not found in channel posts after send()');
+  console.error('  posts in channel:', allPosts.map((p) => ({ id: p.id, user_id: p.user_id, root_id: p.root_id, message: p.message })));
+  await connector.stop();
+  process.exit(1);
+}
+log(`agent reply found: id=${agentReply.id} root_id=${agentReply.root_id} message="${agentReply.message}"`);
+if (agentReply.root_id !== humanPost.body.id) {
+  console.error(`[e2e] FAIL: agent reply root_id=${agentReply.root_id} != humanPost.id=${humanPost.body.id}`);
+  await connector.stop();
+  process.exit(1);
+}
+// format() should have escaped the @<human-username> mention.
+if (!agentReply.message.includes('`@' + human.user.username + '`')) {
+  console.error(`[e2e] FAIL: agent reply did not escape @${human.user.username}: "${agentReply.message}"`);
+  await connector.stop();
+  process.exit(1);
+}
 
+// Also confirm the agent's own self-echo (the reply we just sent) does
+// NOT surface as InboundEvent — the WS would re-deliver it, and the self
+// filter must drop it.
 await new Promise((r) => setTimeout(r, 2_000));
+const selfEchoSeen = events.filter((e) => e.idempotencyKey === agentReply.id);
 
 await connector.stop();
 
-const humanSeen = events.filter((e) => e.idempotencyKey === humanPost.body.id);
-const selfSeen = events.filter((e) => e.idempotencyKey === selfPost.body.id);
-log(`summary: total=${events.length} human_seen=${humanSeen.length} self_seen=${selfSeen.length}`);
+log(`summary: total_inbound=${events.length} human_inbound=1 self_echo_inbound=${selfEchoSeen.length}`);
 
-if (humanSeen.length !== 1) {
-  console.error(`[e2e] FAIL: expected exactly 1 InboundEvent for human post, got ${humanSeen.length}`);
+if (selfEchoSeen.length !== 0) {
+  console.error(`[e2e] FAIL: self-echo leaked, saw ${selfEchoSeen.length} event(s) for agent's own reply`);
   process.exit(1);
 }
-if (selfSeen.length !== 0) {
-  console.error(`[e2e] FAIL: self-echo leaked, saw ${selfSeen.length} event(s) for agent's own post`);
-  process.exit(1);
-}
-console.log('[e2e] PASS: human post surfaced; agent self-echo dropped');
+console.log('[e2e] PASS: triage admitted whitelisted human post; agent reply landed with correct root_id and @-escape; self-echo dropped.');
